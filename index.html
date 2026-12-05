@@ -1,0 +1,173 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0}[hidden]{display:none!important}</style></head><body>
+<title>Blue Intensity Analyzer</title>
+<style>
+/* layout: photo stage left, readings right, log full width below; stacks on phones */
+:root{--bg:#f3f5fa;--card:#fff;--fg:#141a2b;--mut:#5b647a;--line:#d6dbe7;--acc:#2447d8;--on:#fff;--warn:#9a5200;--f:system-ui,sans-serif;--m:ui-monospace,Consolas,monospace}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0c1020;--card:#151b30;--fg:#e8ecf8;--mut:#9aa4bf;--line:#2b3452;--acc:#7c98ff;--on:#0c1020;--warn:#ffb45c;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0c1020;--card:#151b30;--fg:#e8ecf8;--mut:#9aa4bf;--line:#2b3452;--acc:#7c98ff;--on:#0c1020;--warn:#ffb45c;color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font:15px/1.45 var(--f)}
+main{max-width:1100px;margin:auto;padding-block:20px;padding-left:16px;padding-right:16px;display:grid;gap:16px;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}
+header,.wide{grid-column:1/-1}h1{margin:0;font-size:24px}h2{margin:0;font-size:16px}p{margin:4px 0;color:var(--mut)}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px;display:grid;gap:12px;align-content:start;min-width:0}
+@media(max-width:760px){main{grid-template-columns:minmax(0,1fr)}}
+label{display:grid;gap:4px;color:var(--mut);font-size:13px}
+input{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px;min-width:0;width:100%;box-sizing:border-box}
+input[type=range]{padding:0}input[type=checkbox]{width:auto}
+button{font:inherit;padding:8px 14px;border-radius:6px;border:1px solid var(--acc);background:transparent;color:var(--acc);cursor:pointer}
+button.p{background:var(--acc);color:var(--on)}button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:end}.row>label{flex:1 1 140px}
+canvas{display:block;max-width:100%;max-height:65vh;margin:auto;background:#000;border-radius:6px;touch-action:none;cursor:move}
+dl{margin:0;display:grid;grid-template-columns:1fr auto;gap:8px;align-items:baseline}dt{color:var(--mut)}dd{margin:0;text-align:right;font:600 22px var(--m)}
+.warn{color:var(--warn)}.tw{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+textarea{width:100%;height:110px;font:12px var(--m)}
+</style>
+<main>
+<header><h1>Blue Intensity Analyzer</h1><p>Load a reaction photo, drag the circle onto the glowing droplet, then record its blue channel reading. Your photo stays on your device.</p></header>
+
+<section>
+ <div class="row"><label>Reaction photo<input type="file" id="file" accept="image/*"></label><button id="demo">Load example</button></div>
+ <p id="msg" role="status"></p>
+ <canvas id="cv" tabindex="0" aria-label="Photo with target circle. Drag, or use arrow keys, to move the circle."></canvas>
+ <label>Circle radius: <span id="rv"></span><input type="range" id="rad" min="3" max="200" value="50"></label>
+ <label style="display:flex;gap:8px"><input type="checkbox" id="bf">Show blue channel only</label>
+</section>
+
+<section>
+ <label>Sample label<input id="name" placeholder="e.g. Blank, PP"></label>
+ <label>Concentration<input id="conc" type="number" step="any" min="0" placeholder="e.g. 0.01"></label>
+ <label>Unit<input id="unit" value="g"></label>
+ <dl>
+  <dt>Mean blue (0–255)</dt><dd id="mean">–</dd>
+  <dt>Peak blue (0–255)</dt><dd id="peak">–</dd>
+  <dt>Variance vs Blank</dt><dd id="var">–</dd>
+  <dt>Pixels measured</dt><dd id="px">–</dd>
+ </dl>
+ <p id="sat" class="warn"></p>
+ <p id="blank"></p>
+ <div class="row"><button class="p" id="add">Add to log</button><button id="setb">Set as Blank baseline</button></div>
+</section>
+
+<section class="wide">
+ <h2>Results log</h2>
+ <div class="tw"><table><thead><tr><th>#</th><th>Sample</th><th>Conc.</th><th>Mean B</th><th>Peak B</th><th>Variance</th><th>Radius (px)</th><th>File</th><th></th></tr></thead><tbody id="log"></tbody></table></div>
+ <div class="row"><button class="p" id="csv">Download CSV</button><button id="clear">Clear log</button></div>
+ <textarea id="out" hidden readonly aria-label="CSV text"></textarea>
+ <p>Variance = (sample mean − Blank mean) ÷ Blank mean × 100. For comparable results, shoot every sample with the same light source, distance, and locked exposure, ISO and white balance.</p>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id), cv=$('cv'), g=cv.getContext('2d',{willReadFrequently:true});
+const src=document.createElement('canvas'), s=src.getContext('2d',{willReadFrequently:true});
+const blue=document.createElement('canvas');
+let c={x:0,y:0,r:50}, cur=null, file='', isDemo=false, log=[], blank=null, drag=null, armed=false;
+try{const d=JSON.parse(localStorage.getItem('bia'));if(d){log=d.log||[];blank=d.blank??null}}catch(e){}
+const save=()=>{try{localStorage.setItem('bia',JSON.stringify({log,blank}))}catch(e){}};
+
+function measure(data,w,h,x0,y0,cx,cy,r){
+  let sum=0,n=0,peak=0,sat=0;
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+    const dx=x0+x+.5-cx,dy=y0+y+.5-cy;
+    if(dx*dx+dy*dy>r*r)continue;
+    const b=data[(y*w+x)*4+2];sum+=b;n++;if(b>peak)peak=b;if(b>=255)sat++;
+  }
+  return n?{mean:sum/n,peak,n,sat:sat/n}:null;
+}
+const pct=m=>blank&&blank.mean>0?(m-blank.mean)/blank.mean*100:null;
+const fp=v=>v===null?'–':(v>0?'+':'')+v.toFixed(2)+'%';
+
+function load(source,w,h,name,demo){
+  const k=Math.min(1,4096/Math.max(w,h));
+  src.width=blue.width=cv.width=Math.round(w*k);src.height=blue.height=cv.height=Math.round(h*k);
+  s.fillStyle='#000';s.fillRect(0,0,src.width,src.height);s.drawImage(source,0,0,src.width,src.height);
+  const im=s.getImageData(0,0,src.width,src.height);
+  for(let i=0;i<im.data.length;i+=4){im.data[i]=0;im.data[i+1]=0}
+  blue.getContext('2d').putImageData(im,0,0);
+  const m=Math.min(src.width,src.height);
+  $('rad').max=Math.ceil(m/2);
+  c={x:src.width/2,y:src.height/2,r:Math.max(3,Math.round(m*.12))};
+  $('rad').value=c.r;file=name;isDemo=demo;
+  $('msg').textContent=demo?'Example image (computer-generated). Load your own photo to measure real samples.':name;
+  update();
+}
+function update(){
+  const x0=Math.max(0,Math.floor(c.x-c.r)),y0=Math.max(0,Math.floor(c.y-c.r));
+  const w=Math.min(src.width,Math.ceil(c.x+c.r))-x0,h=Math.min(src.height,Math.ceil(c.y+c.r))-y0;
+  cur=w>0&&h>0?measure(s.getImageData(x0,y0,w,h).data,w,h,x0,y0,c.x,c.y,c.r):null;
+  g.drawImage($('bf').checked?blue:src,0,0);
+  const lw=Math.max(1.5,cv.width/(cv.clientWidth||cv.width)*2);
+  for(const [col,wd] of [['#000',lw*2],['#ffe14d',lw]]){g.strokeStyle=col;g.lineWidth=wd;g.beginPath();g.arc(c.x,c.y,c.r+lw,0,7);g.stroke()}
+  $('rv').textContent=c.r+' px';
+  $('mean').textContent=cur?cur.mean.toFixed(2):'–';
+  $('peak').textContent=cur?cur.peak:'–';
+  $('px').textContent=cur?cur.n.toLocaleString():'–';
+  $('var').textContent=cur?fp(pct(cur.mean)):'–';
+  $('sat').textContent=cur&&cur.sat>.01?(cur.sat*100).toFixed(1)+'% of pixels are saturated at 255, so brightness is under-reported. Retake with lower exposure.':'';
+  $('blank').textContent=blank?'Blank baseline: '+blank.mean.toFixed(2)+' ('+blank.name+')':'No Blank set yet. Measure your Blank first.';
+  $('add').disabled=$('setb').disabled=!cur||isDemo;
+}
+function table(){
+  $('log').textContent='';
+  if(!log.length){const td=$('log').insertRow().insertCell();td.colSpan=9;td.textContent='No results yet. Load your own photo, then press Add to log.'}
+  log.forEach((r,i)=>{
+    const tr=$('log').insertRow();
+    for(const v of [i+1,r.name+(blank&&blank.id===r.id?' (Blank)':''),(r.conc+' '+(r.conc===''?'':r.unit)).trim(),r.mean.toFixed(2),r.peak,fp(pct(r.mean)),r.r,r.file])tr.insertCell().textContent=v;
+    const b=document.createElement('button');b.textContent='Remove';
+    b.onclick=()=>{log.splice(i,1);if(blank&&blank.id===r.id)blank=null;save();table();if(cur)update()};
+    tr.insertCell().append(b);
+  });
+  $('csv').disabled=$('clear').disabled=!log.length;
+}
+function add(asBlank){
+  if(!cur||isDemo)return;
+  const r={id:Date.now(),time:new Date().toISOString(),name:$('name').value.trim()||(asBlank?'Blank':'Sample '+(log.length+1)),conc:$('conc').value,unit:$('unit').value,mean:cur.mean,peak:cur.peak,n:cur.n,sat:cur.sat,r:c.r,x:Math.round(c.x),y:Math.round(c.y),file};
+  log.push(r);if(asBlank)blank={id:r.id,mean:r.mean,name:r.name};
+  save();table();update();$('msg').textContent='Added "'+r.name+'" to the log.';
+}
+function csvText(){
+  const q=v=>{v=String(v);if(/^[=+\-@]/.test(v)&&isNaN(v))v="'"+v;return '"'+v.replace(/"/g,'""')+'"'};
+  const rows=[['Sample','Concentration','Unit','Mean Blue','Peak Blue','Variance % vs Blank','Blank Mean','Saturated %','Pixels','Radius px','Center X','Center Y','File','Time (UTC)']];
+  for(const r of log){const p=pct(r.mean);rows.push([r.name,r.conc,r.unit,r.mean.toFixed(2),r.peak,p===null?'':p.toFixed(2),blank?blank.mean.toFixed(2):'',(r.sat*100).toFixed(2),r.n,r.r,r.x,r.y,r.file,r.time])}
+  return rows.map(a=>a.map(q).join(',')).join('\r\n');
+}
+$('csv').onclick=async()=>{
+  const data=csvText(),filename='blue-intensity-results.csv';
+  const fallback=()=>{$('out').hidden=false;$('out').value=data;$('out').select()};
+  if(window.claude?.use){
+    const d=await window.claude.use('downloads');
+    if(!d)return fallback();
+    try{await d.save({filename,data})}catch(e){fallback()}
+  }else{
+    const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['﻿'+data],{type:'text/csv'}));a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  }
+};
+$('clear').onclick=()=>{
+  if(!armed){armed=true;$('clear').textContent='Press again to clear all';setTimeout(()=>{armed=false;$('clear').textContent='Clear log'},3000);return}
+  armed=false;$('clear').textContent='Clear log';log=[];blank=null;$('out').hidden=true;save();table();update();
+};
+$('add').onclick=()=>add(false);$('setb').onclick=()=>add(true);
+$('rad').oninput=e=>{c.r=+e.target.value;update()};$('bf').onchange=update;
+$('file').onchange=e=>{
+  const f=e.target.files[0];if(!f)return;
+  const url=URL.createObjectURL(f),im=new Image();
+  im.onload=()=>{load(im,im.naturalWidth,im.naturalHeight,f.name,false);URL.revokeObjectURL(url)};
+  im.onerror=()=>{$('msg').textContent='Could not open this file. Use a JPG or PNG photo (HEIC often does not work).';URL.revokeObjectURL(url)};
+  im.src=url;e.target.value='';
+};
+const pt=e=>{const b=cv.getBoundingClientRect();return{x:(e.clientX-b.left)*cv.width/b.width,y:(e.clientY-b.top)*cv.height/b.height}};
+const move=(x,y)=>{c.x=Math.min(cv.width,Math.max(0,x));c.y=Math.min(cv.height,Math.max(0,y));update()};
+cv.onpointerdown=e=>{const p=pt(e);cv.setPointerCapture(e.pointerId);if(Math.hypot(p.x-c.x,p.y-c.y)>c.r)move(p.x,p.y);drag={x:c.x-p.x,y:c.y-p.y}};
+cv.onpointermove=e=>{if(drag){const p=pt(e);move(p.x+drag.x,p.y+drag.y)}};
+cv.onpointerup=cv.onpointercancel=()=>drag=null;
+cv.onkeydown=e=>{const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];if(d){e.preventDefault();const k=e.shiftKey?10:1;move(c.x+d[0]*k,c.y+d[1]*k)}};
+function demo(){
+  const d=document.createElement('canvas');d.width=640;d.height=440;const x=d.getContext('2d');
+  x.fillStyle='#05060c';x.fillRect(0,0,640,440);
+  const gr=x.createRadialGradient(320,220,5,320,220,110);gr.addColorStop(0,'#9fd0ff');gr.addColorStop(.45,'#2f6fe8');gr.addColorStop(1,'#05060c');
+  x.fillStyle=gr;x.beginPath();x.arc(320,220,110,0,7);x.fill();
+  load(d,640,440,'example',true);
+}
+$('demo').onclick=demo;table();demo();
+</script>
+</body></html>
